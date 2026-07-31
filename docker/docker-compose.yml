@@ -1,0 +1,68 @@
+services:
+  victim:
+    build:
+      context: ..
+      dockerfile: docker/victim.Dockerfile
+    networks:
+      - testbed
+    # backend actually listens on 8000, but network_mode: service:victim
+    # means backend shares this container's network namespace and can't
+    # declare its own ports -- the publish has to live here instead.
+    ports:
+      - "8000:8000"
+
+  attacker:
+    build:
+      context: ..
+      dockerfile: docker/attacker.Dockerfile
+    networks:
+      - testbed
+    volumes:
+      - ./attack_scripts:/attack_scripts:ro
+    depends_on:
+      - victim
+
+  benign-traffic:
+    image: curlimages/curl:latest
+    networks:
+      - testbed
+    volumes:
+      - ./benign_traffic.sh:/benign_traffic.sh:ro
+    entrypoint: ["/bin/sh"]
+    command: ["/benign_traffic.sh"]
+    depends_on:
+      - victim
+
+  ids:
+    build:
+      context: ..
+      dockerfile: docker/ids.Dockerfile
+    # Shares the victim's network namespace -- a Docker bridge only
+    # delivers each packet to its intended recipient (like a switch), so
+    # just being "on the same network" wouldn't let this container see
+    # attacker<->victim traffic. Sharing the namespace makes it see
+    # everything the victim's own interface sees, and lets its iptables
+    # rules directly affect the victim's real traffic.
+    network_mode: "service:victim"
+    cap_add:
+      - NET_ADMIN
+    env_file:
+      - ../.env
+    depends_on:
+      - victim
+
+  backend:
+    build:
+      context: ..
+      dockerfile: docker/backend.Dockerfile
+    network_mode: "service:victim"
+    cap_add:
+      - NET_ADMIN
+    env_file:
+      - ../.env
+    depends_on:
+      - victim
+
+networks:
+  testbed:
+    driver: bridge

@@ -10,6 +10,15 @@ never send a polite FIN/RST.
 Only TCP and UDP are tracked: ICMP and other protocols have no port concept
 and aren't part of the CICIDS feature set this project trains on.
 
+Also tracks a per-source-IP, rolling-window count of distinct destination
+ports contacted (on_scan_detected). This exists because a port scan isn't
+necessarily visible in any *single* flow's shape -- if the scanning tool
+completes a full, graceful connection per port (rather than an abrupt
+half-open probe), each individual flow can look statistically identical to
+ordinary short-lived traffic. What actually marks it as a scan is that one
+source touched many distinct ports in a short window; no single flow's
+classifier can see that on its own, so it's tracked here instead.
+
 Requires CAP_NET_RAW/CAP_NET_ADMIN (or root) to actually capture packets.
 """
 
@@ -26,18 +35,30 @@ from ids.features import FlowAccumulator, FlowKey
 FLOW_TIMEOUT_SECONDS = 30.0
 SWEEP_INTERVAL_SECONDS = 5.0
 
+SCAN_WINDOW_SECONDS = 5.0
+SCAN_PORT_THRESHOLD = 20
+
 TCP_PROTO = 6
 UDP_PROTO = 17
 
 OnFlowReady = Callable[[FlowKey, FlowAccumulator], None]
+OnScanDetected = Callable[[str, int], None]
 
 
 class Sniffer:
-    def __init__(self, interface: str, on_flow_ready: OnFlowReady):
+    def __init__(
+        self,
+        interface: str,
+        on_flow_ready: OnFlowReady,
+        on_scan_detected: OnScanDetected | None = None,
+    ):
         self.interface = interface
         self.on_flow_ready = on_flow_ready
+        self.on_scan_detected = on_scan_detected
         self._flows: dict[tuple, FlowAccumulator] = {}
         self._closed: set[tuple] = set()
+        self._port_activity: dict[str, list[tuple[float, int]]] = {}
+        self._flagged_scanners: set[str] = set()
         self._lock = threading.Lock()
         self._stop_event = threading.Event()
 
@@ -76,6 +97,8 @@ class Sniffer:
         timestamp = float(pkt.time)
         size = len(pkt)
 
+        scan_alert: tuple[str, int] | None = None
+
         with self._lock:
             if forward_key in self._flows:
                 key, is_forward = forward_key, True
@@ -84,11 +107,38 @@ class Sniffer:
             else:
                 key, is_forward = forward_key, True
                 self._flows[key] = FlowAccumulator(key=FlowKey(*key), start_time=timestamp)
+                scan_alert = self._record_new_flow_for_scan_detection(
+                    ip_layer.src, dport, timestamp
+                )
 
             self._flows[key].add_packet(timestamp, size, is_forward, tcp_flags)
 
             if "F" in tcp_flags or "R" in tcp_flags:
                 self._closed.add(key)
+
+        if scan_alert is not None and self.on_scan_detected is not None:
+            self.on_scan_detected(*scan_alert)
+
+    def _record_new_flow_for_scan_detection(
+        self, src_ip: str, dst_port: int, timestamp: float
+    ) -> tuple[str, int] | None:
+        """Must be called with self._lock held. Returns (src_ip, distinct_port_count)
+        the first time src_ip crosses SCAN_PORT_THRESHOLD within the rolling
+        window, or None otherwise (including if already flagged, so a single
+        ongoing scan only triggers one callback)."""
+        history = self._port_activity.setdefault(src_ip, [])
+        history.append((timestamp, dst_port))
+        cutoff = timestamp - SCAN_WINDOW_SECONDS
+        history[:] = [(t, p) for t, p in history if t >= cutoff]
+
+        if src_ip in self._flagged_scanners:
+            return None
+
+        distinct_ports = {p for _, p in history}
+        if len(distinct_ports) >= SCAN_PORT_THRESHOLD:
+            self._flagged_scanners.add(src_ip)
+            return src_ip, len(distinct_ports)
+        return None
 
     def _sweep_loop(self) -> None:
         while not self._stop_event.is_set():

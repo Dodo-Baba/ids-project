@@ -1,0 +1,54 @@
+@import "tailwindcss";
+
+@theme {
+  --font-mono: "JetBrains Mono", ui-monospace, monospace;
+  --font-sans: "Inter", system-ui, sans-serif;
+
+  --color-graphite: #0a0d12;
+  --color-panel: #12161f;
+  --color-hairline: #232a38;
+  --color-ink: #c9d1db;
+  --color-ink-bright: #f3f5f8;
+  --color-ink-dim: #6b7480;
+  --color-signal: #ffb020;
+  --color-signal-dim: #7a5218;
+  --color-resolved: #5cc8c8;
+  --color-resolved-dim: #2f6363;
+
+  /* Categorical (detection TYPE identity) -- kept separate from the status
+     colors above (signal/resolved), which encode blocked/reviewed STATE.
+     Validated with dataviz's validate_palette.js against this dark surface. */
+  --color-cat-ml: #786fe0;
+  --color-cat-scan: #e0567f;
+}
+
+@keyframes pulse-dot {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.35;
+  }
+}
+
+@keyframes row-arrive {
+  0% {
+    background-color: color-mix(in srgb, var(--color-signal) 22%, transparent);
+  }
+  100% {
+    background-color: transparent;
+  }
+}
+
+body {
+  margin: 0;
+  background: var(--color-graphite);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  * {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+  }
+}

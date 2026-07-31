@@ -20,9 +20,8 @@ import joblib
 
 from ids.features import FEATURE_NAMES, FlowAccumulator, FlowKey
 
-DEFAULT_MODEL_PATH = (
-    Path(__file__).resolve().parent.parent / "research" / "models" / "xgboost_weighted.joblib"
-)
+MODELS_DIR = Path(__file__).resolve().parent.parent / "research" / "models"
+DEFAULT_MODEL_PATH = MODELS_DIR / "xgboost_weighted.joblib"
 DECISION_THRESHOLD = 0.5
 
 
@@ -42,7 +41,18 @@ class Detector:
         threshold: float = DECISION_THRESHOLD,
         model=None,
     ):
-        self.model = model if model is not None else joblib.load(model_path)
+        if model is not None:
+            self.model = model
+        else:
+            # Defense in depth: even though model_path is never attacker- or
+            # user-controlled today (it's a hardcoded constant), require any
+            # path passed here to still resolve inside research/models/, so
+            # a future change that lets this come from config/input doesn't
+            # silently turn joblib.load into an arbitrary-file loader.
+            resolved = Path(model_path).resolve()
+            if MODELS_DIR not in resolved.parents:
+                raise ValueError(f"model_path must be inside {MODELS_DIR}, got {resolved}")
+            self.model = joblib.load(resolved)
         self.threshold = threshold
 
     def score(self, flow_key: FlowKey, flow: FlowAccumulator) -> DetectionResult:

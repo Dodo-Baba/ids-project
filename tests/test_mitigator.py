@@ -1,8 +1,11 @@
 import itertools
+from dataclasses import dataclass
+
+import pytest
 
 from ids.detector import DetectionResult
-from ids.mitigator import Mitigator
 from ids.features import FlowKey
+from ids.mitigator import Mitigator
 
 
 class FakeCollection:
@@ -29,12 +32,35 @@ class FakeCollection:
             doc.update(update["$set"])
 
 
-class RecordingIptables:
+@dataclass
+class FakeCompletedProcess:
+    returncode: int
+
+
+class FakeIptables:
+    """Tracks blocked IPs like a real iptables INPUT chain would, so -C
+    (check) / -I (insert) / -D (delete) behave consistently -- needed since
+    Mitigator now checks -C before deciding whether to -I or -D."""
+
     def __init__(self):
         self.calls: list[list[str]] = []
+        self._blocked_ips: set[str] = set()
 
-    def __call__(self, args: list[str]) -> None:
+    def __call__(self, args: list[str]) -> FakeCompletedProcess:
         self.calls.append(args)
+        action, ip = args[0], args[3]
+
+        if action == "-C":
+            return FakeCompletedProcess(returncode=0 if ip in self._blocked_ips else 1)
+        if action == "-I":
+            self._blocked_ips.add(ip)
+            return FakeCompletedProcess(returncode=0)
+        if action == "-D":
+            if ip in self._blocked_ips:
+                self._blocked_ips.discard(ip)
+                return FakeCompletedProcess(returncode=0)
+            return FakeCompletedProcess(returncode=1)
+        raise ValueError(f"unexpected iptables action {action!r}")
 
 
 def make_detection_result(confidence=0.9, src_ip="192.168.1.50") -> DetectionResult:
@@ -47,7 +73,7 @@ def make_detection_result(confidence=0.9, src_ip="192.168.1.50") -> DetectionRes
 
 
 def make_mitigator():
-    iptables = RecordingIptables()
+    iptables = FakeIptables()
     collection = FakeCollection()
     mitigator = Mitigator(collection=collection, iptables_runner=iptables)
     return mitigator, iptables, collection
@@ -59,7 +85,7 @@ def test_block_applies_iptables_drop_rule_for_attacker_ip():
 
     mitigator.block(result)
 
-    assert iptables.calls == [["-I", "INPUT", "-s", "10.0.0.99", "-j", "DROP"]]
+    assert ["-I", "INPUT", "-s", "10.0.0.99", "-j", "DROP"] in iptables.calls
 
 
 def test_block_writes_review_record_with_evidence():
@@ -75,6 +101,43 @@ def test_block_writes_review_record_with_evidence():
     assert doc["blocked"] is True
     assert doc["reviewed"] is False
     assert doc["llm_reasoning"] is None
+    assert doc["new_iptables_rule"] is True
+
+
+def test_block_rejects_malformed_source_ip():
+    mitigator, iptables, _ = make_mitigator()
+    result = make_detection_result(src_ip="not-an-ip; rm -rf /")
+
+    with pytest.raises(ValueError):
+        mitigator.block(result)
+
+    # Must never reach the point of shelling out with bad input.
+    assert iptables.calls == []
+
+
+def test_repeated_detection_for_same_ip_does_not_duplicate_iptables_rule():
+    mitigator, iptables, _ = make_mitigator()
+
+    mitigator.block(make_detection_result(src_ip="10.0.0.7"))
+    second_record_id = mitigator.block(make_detection_result(src_ip="10.0.0.7"))
+
+    insert_calls = [c for c in iptables.calls if c[0] == "-I"]
+    assert len(insert_calls) == 1
+
+    mitigator.collection.find_one({"_id": second_record_id})["new_iptables_rule"] is False
+
+
+def test_block_for_scan_applies_iptables_rule_and_records_heuristic_evidence():
+    mitigator, iptables, collection = make_mitigator()
+
+    record_id = mitigator.block_for_scan("10.0.0.42", distinct_port_count=37)
+
+    assert ["-I", "INPUT", "-s", "10.0.0.42", "-j", "DROP"] in iptables.calls
+    doc = collection.find_one({"_id": record_id})
+    assert doc["blocked_ip"] == "10.0.0.42"
+    assert doc["detection_type"] == "port_scan_heuristic"
+    assert doc["distinct_ports_contacted"] == 37
+    assert doc["blocked"] is True
 
 
 def test_unblock_removes_iptables_rule_and_marks_reviewed():
@@ -107,3 +170,16 @@ def test_unblock_twice_is_a_no_op_the_second_time():
     assert mitigator.unblock(record_id) is False
     # Only one -D call, not two, since the second unblock() found nothing to do.
     assert iptables.calls.count(["-D", "INPUT", "-s", "192.168.1.50", "-j", "DROP"]) == 1
+
+
+def test_unblock_does_not_mark_reviewed_if_iptables_delete_fails():
+    mitigator, iptables, collection = make_mitigator()
+    record_id = mitigator.block(make_detection_result(src_ip="10.0.0.5"))
+    # Simulate the rule having vanished from the firewall some other way.
+    iptables._blocked_ips.discard("10.0.0.5")
+
+    unblocked = mitigator.unblock(record_id)
+
+    assert unblocked is False
+    doc = collection.find_one({"_id": record_id})
+    assert doc["blocked"] is True  # unchanged -- we didn't lie about the firewall state
