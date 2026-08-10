@@ -3,6 +3,7 @@ import { getStats, listDetections, unblockDetection } from './api'
 import { DetectionsChart } from './components/DetectionsChart'
 import { DetectionTable } from './components/DetectionTable'
 import { Sidebar, type Page } from './components/Sidebar'
+import { SimulatePage } from './components/SimulatePage'
 import { StatStrip } from './components/StatStrip'
 import type { Detection, Stats } from './types'
 
@@ -20,6 +21,10 @@ const PAGE_META: Record<Page, { title: string; description: string }> = {
   review: {
     title: 'Review queue',
     description: 'Auto-blocked IPs awaiting a human decision to unblock.',
+  },
+  simulate: {
+    title: 'Simulate',
+    description: 'Trigger a real attack in the isolated testbed and watch it get caught (or not).',
   },
 }
 
@@ -122,6 +127,8 @@ function App() {
               emptyMessage="No IPs currently blocked."
             />
           )}
+
+          {page === 'simulate' && <SimulatePage />}
         </div>
       </main>
     </div>

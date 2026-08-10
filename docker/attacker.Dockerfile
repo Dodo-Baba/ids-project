@@ -1,11 +1,14 @@
-# Attack tooling container for the testbed. Sits idle (sleep infinity) so
-# attacks are triggered on demand via docker compose exec + attack_scripts/,
-# giving controlled, repeatable demos instead of everything firing at once.
+# Attack tooling container for the testbed. Runs a small trigger server
+# (attacker_trigger_server.py) so attacks can be launched on demand -- either
+# from the dashboard's Simulate page (via the backend) or manually via
+# `docker compose exec attacker bash /attack_scripts/<name>.sh`.
 FROM kalilinux/kali-rolling
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
-        nmap hping3 hydra iputils-ping \
+        nmap hping3 hydra iputils-ping python3 \
     && rm -rf /var/lib/apt/lists/*
 
-CMD ["sleep", "infinity"]
+COPY docker/attacker_trigger_server.py /attacker_trigger_server.py
+
+CMD ["python3", "/attacker_trigger_server.py"]

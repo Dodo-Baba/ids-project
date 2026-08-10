@@ -5,6 +5,7 @@ Endpoints:
     GET  /api/detections/{id}       single detection record
     POST /api/detections/{id}/unblock   lift the iptables block, mark reviewed
     GET  /api/stats                 summary counts for the dashboard header
+    POST /api/simulate/{attack}     trigger a whitelisted attack script in the testbed
 
 Runs inside the Docker testbed sharing the victim's network namespace (see
 docker-compose.yml) so unblock() can issue real iptables commands -- this
@@ -13,6 +14,9 @@ must never run directly on the host machine's own firewall.
 
 from __future__ import annotations
 
+import json
+import urllib.error
+import urllib.request
 from datetime import timezone
 
 from bson import ObjectId
@@ -21,6 +25,12 @@ from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 
 from ids.mitigator import Mitigator
+
+# Mirrors docker/attacker_trigger_server.py's SCRIPTS keys. Kept as an
+# explicit whitelist here too (not just trusting the trigger server) so a
+# malformed/unexpected path never even reaches that internal service.
+SIMULATABLE_ATTACKS = {"port_scan", "syn_flood", "dos_flood", "brute_force"}
+ATTACKER_TRIGGER_URL = "http://attacker:9000"
 
 app = FastAPI(title="IDS Review API")
 
@@ -89,3 +99,18 @@ def stats():
         "currently_blocked": mitigator.collection.count_documents({"blocked": True}),
         "reviewed": mitigator.collection.count_documents({"reviewed": True}),
     }
+
+
+@app.post("/api/simulate/{attack}")
+def simulate_attack(attack: str):
+    if attack not in SIMULATABLE_ATTACKS:
+        raise HTTPException(status_code=404, detail=f"Unknown attack {attack!r}")
+
+    request = urllib.request.Request(f"{ATTACKER_TRIGGER_URL}/run/{attack}", method="POST")
+    try:
+        with urllib.request.urlopen(request, timeout=65) as response:
+            return json.load(response)
+    except urllib.error.HTTPError as e:
+        raise HTTPException(status_code=502, detail=json.load(e).get("error", str(e)))
+    except urllib.error.URLError as e:
+        raise HTTPException(status_code=502, detail=f"Could not reach attacker container: {e}")

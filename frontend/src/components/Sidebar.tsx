@@ -1,4 +1,4 @@
-export type Page = 'overview' | 'monitoring' | 'review'
+export type Page = 'overview' | 'monitoring' | 'review' | 'simulate'
 
 interface NavItem {
   id: Page
@@ -10,6 +10,7 @@ const NAV_ITEMS: NavItem[] = [
   { id: 'overview', label: 'Overview', hint: 'Stats + activity' },
   { id: 'monitoring', label: 'Monitoring', hint: 'Live traffic feed' },
   { id: 'review', label: 'Review queue', hint: 'Unblock IPs' },
+  { id: 'simulate', label: 'Simulate', hint: 'Trigger test attacks' },
 ]
 
 interface SidebarProps {
