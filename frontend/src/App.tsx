@@ -2,16 +2,29 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import { getStats, listDetections, unblockDetection } from './api'
 import { DetectionsChart } from './components/DetectionsChart'
 import { DetectionTable } from './components/DetectionTable'
+import { Sidebar, type Page } from './components/Sidebar'
 import { StatStrip } from './components/StatStrip'
 import type { Detection, Stats } from './types'
 
 const POLL_INTERVAL_MS = 3000
 
-type Tab = 'live' | 'review'
+const PAGE_META: Record<Page, { title: string; description: string }> = {
+  overview: {
+    title: 'Overview',
+    description: 'Detection volume and current status at a glance.',
+  },
+  monitoring: {
+    title: 'Monitoring',
+    description: 'Every flow the model and heuristic have scored, newest first.',
+  },
+  review: {
+    title: 'Review queue',
+    description: 'Auto-blocked IPs awaiting a human decision to unblock.',
+  },
+}
 
 function App() {
-  const [tab, setTab] = useState<Tab>('live')
-  const [detections, setDetections] = useState<Detection[]>([])
+  const [page, setPage] = useState<Page>('overview')
   const [allDetections, setAllDetections] = useState<Detection[]>([])
   const [stats, setStats] = useState<Stats | null>(null)
   const [error, setError] = useState<string | null>(null)
@@ -21,28 +34,21 @@ function App() {
 
   const refresh = useCallback(async () => {
     try {
-      const blocked = tab === 'review' ? true : undefined
-      const [detectionsResult, allResult, statsResult] = await Promise.all([
-        listDetections(blocked),
-        tab === 'review' ? listDetections() : Promise.resolve(null),
-        getStats(),
-      ])
-      const fullList = allResult ?? detectionsResult
+      const [detectionsResult, statsResult] = await Promise.all([listDetections(), getStats()])
 
       const freshlySeen = new Set(
-        fullList.map((d) => d.id).filter((id) => !knownIds.current.has(id)),
+        detectionsResult.map((d) => d.id).filter((id) => !knownIds.current.has(id)),
       )
-      fullList.forEach((d) => knownIds.current.add(d.id))
+      detectionsResult.forEach((d) => knownIds.current.add(d.id))
 
-      setDetections(detectionsResult)
-      setAllDetections(fullList)
+      setAllDetections(detectionsResult)
       setStats(statsResult)
       setNewIds(freshlySeen)
       setError(null)
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to reach the backend')
     }
-  }, [tab])
+  }, [])
 
   useEffect(() => {
     refresh()
@@ -62,80 +68,62 @@ function App() {
     }
   }
 
+  const blockedDetections = allDetections.filter((d) => d.blocked)
+  const meta = PAGE_META[page]
+
   return (
-    <div className="min-h-screen bg-graphite font-sans">
-      <div className="mx-auto max-w-5xl px-4 py-10 sm:px-6 lg:px-8">
-        <header className="mb-8 flex items-start justify-between">
-          <div>
-            <h1 className="font-mono text-2xl font-bold tracking-tight text-ink-bright">
-              IDS Review
-            </h1>
-            <p className="mt-1.5 text-sm text-ink-dim">
-              Live traffic classification and auto-blocked IPs awaiting review.
-            </p>
-          </div>
-          <div className="mt-1 flex items-center gap-2 font-mono text-xs font-medium uppercase tracking-wider text-resolved">
-            <span className="relative flex h-2 w-2">
-              <span className="absolute inline-flex h-full w-full animate-[pulse-dot_2s_ease-in-out_infinite] rounded-full bg-resolved" />
-              <span className="relative inline-flex h-2 w-2 rounded-full bg-resolved" />
-            </span>
-            Monitoring
-          </div>
-        </header>
+    <div className="flex min-h-screen bg-graphite font-sans">
+      <Sidebar active={page} onNavigate={setPage} reviewCount={blockedDetections.length} />
 
-        {error && (
-          <div className="mb-6 rounded-md border border-signal-dim bg-signal-dim/10 px-4 py-3 font-sans text-sm text-signal">
-            {error}
-          </div>
-        )}
+      <main className="flex-1 px-6 py-10 sm:px-8 lg:px-10">
+        <div className="mx-auto max-w-4xl">
+          <header className="mb-8">
+            <h2 className="font-mono text-xl font-bold tracking-tight text-ink-bright">
+              {meta.title}
+            </h2>
+            <p className="mt-1.5 text-sm text-ink-dim">{meta.description}</p>
+          </header>
 
-        <div className="mb-6">
-          <DetectionsChart detections={allDetections} />
+          {error && (
+            <div className="mb-6 rounded-md border border-signal-dim bg-signal-dim/10 px-4 py-3 font-sans text-sm text-signal">
+              {error}
+            </div>
+          )}
+
+          {page === 'overview' && (
+            <>
+              <div className="mb-6">
+                <DetectionsChart detections={allDetections} />
+              </div>
+              <StatStrip
+                stats={[
+                  { label: 'Total detections', value: stats?.total ?? 0 },
+                  { label: 'Currently blocked', value: stats?.currently_blocked ?? 0, tone: 'signal' },
+                  { label: 'Reviewed', value: stats?.reviewed ?? 0, tone: 'resolved' },
+                ]}
+              />
+            </>
+          )}
+
+          {page === 'monitoring' && (
+            <DetectionTable
+              detections={allDetections}
+              newIds={newIds}
+              emptyMessage="No detections yet."
+            />
+          )}
+
+          {page === 'review' && (
+            <DetectionTable
+              detections={blockedDetections}
+              onUnblock={handleUnblock}
+              unblockingId={unblockingId}
+              newIds={newIds}
+              emptyMessage="No IPs currently blocked."
+            />
+          )}
         </div>
-
-        <div className="mb-6">
-          <StatStrip
-            stats={[
-              { label: 'Total detections', value: stats?.total ?? 0 },
-              { label: 'Currently blocked', value: stats?.currently_blocked ?? 0, tone: 'signal' },
-              { label: 'Reviewed', value: stats?.reviewed ?? 0, tone: 'resolved' },
-            ]}
-          />
-        </div>
-
-        <div className="mb-4 flex gap-1 border-b border-hairline">
-          {(['live', 'review'] as const).map((t) => (
-            <button
-              key={t}
-              type="button"
-              onClick={() => setTab(t)}
-              className={`-mb-px border-b-2 px-4 py-2 font-mono text-xs font-medium uppercase tracking-wider transition-colors ${
-                tab === t
-                  ? 'border-signal text-ink-bright'
-                  : 'border-transparent text-ink-dim hover:text-ink'
-              }`}
-            >
-              {t === 'live' ? 'Live feed' : 'Review queue'}
-            </button>
-          ))}
-        </div>
-
-        {tab === 'live' ? (
-          <DetectionTable
-            detections={detections}
-            newIds={newIds}
-            emptyMessage="No detections yet."
-          />
-        ) : (
-          <DetectionTable
-            detections={detections}
-            onUnblock={handleUnblock}
-            unblockingId={unblockingId}
-            newIds={newIds}
-            emptyMessage="No IPs currently blocked."
-          />
-        )}
-      </div>
+      </main>
     </div>
   )
 }

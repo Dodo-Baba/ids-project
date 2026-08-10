@@ -72,10 +72,15 @@ def make_detection_result(confidence=0.9, src_ip="192.168.1.50") -> DetectionRes
     )
 
 
-def make_mitigator():
+def make_mitigator(protected_ips=frozenset()):
     iptables = FakeIptables()
     collection = FakeCollection()
-    mitigator = Mitigator(collection=collection, iptables_runner=iptables)
+    # protected_ips defaults to empty (not None) so tests stay deterministic
+    # -- passing None triggers a real network route lookup to auto-detect
+    # the host's own IP, which doesn't belong in an isolated unit test.
+    mitigator = Mitigator(
+        collection=collection, iptables_runner=iptables, protected_ips=set(protected_ips)
+    )
     return mitigator, iptables, collection
 
 
@@ -138,6 +143,29 @@ def test_block_for_scan_applies_iptables_rule_and_records_heuristic_evidence():
     assert doc["detection_type"] == "port_scan_heuristic"
     assert doc["distinct_ports_contacted"] == 37
     assert doc["blocked"] is True
+
+
+def test_block_never_applies_iptables_rule_for_a_protected_ip():
+    mitigator, iptables, collection = make_mitigator(protected_ips={"172.18.0.2"})
+    result = make_detection_result(src_ip="172.18.0.2")
+
+    record_id = mitigator.block(result)
+
+    assert iptables.calls == []
+    doc = collection.find_one({"_id": record_id})
+    assert doc["blocked"] is False
+    assert doc["self_block_skipped"] is True
+
+
+def test_block_for_scan_never_applies_iptables_rule_for_a_protected_ip():
+    mitigator, iptables, collection = make_mitigator(protected_ips={"172.18.0.2"})
+
+    record_id = mitigator.block_for_scan("172.18.0.2", distinct_port_count=25)
+
+    assert iptables.calls == []
+    doc = collection.find_one({"_id": record_id})
+    assert doc["blocked"] is False
+    assert doc["self_block_skipped"] is True
 
 
 def test_unblock_removes_iptables_rule_and_marks_reviewed():

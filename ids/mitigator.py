@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import ipaddress
 import os
+import socket
 import subprocess
 from datetime import datetime, timezone
 from pathlib import Path
@@ -39,6 +40,25 @@ def run_iptables(args: list[str]) -> subprocess.CompletedProcess:
     return subprocess.run(["iptables", *args], capture_output=True, text=True)
 
 
+def detect_own_ip() -> str | None:
+    """Best-effort discovery of the protected host's own IP (the victim's,
+    since ids/backend share its network namespace) -- opening a UDP "connect"
+    does no actual handshake, just a routing lookup, so this is safe and
+    doesn't send any packets. Used to stop the IDS from ever blocking the
+    host it's protecting: e.g. that host's own retried connections to a
+    temporarily-unreachable service (a real incident hit during development
+    -- MongoDB Atlas paused mid-session, and the victim's resulting retry
+    traffic to it was confidently misclassified as an attack by the ML
+    model, auto-blocking the victim's own IP).
+    """
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.connect(("8.8.8.8", 80))
+            return s.getsockname()[0]
+    except OSError:
+        return None
+
+
 class Mitigator:
     def __init__(
         self,
@@ -47,6 +67,7 @@ class Mitigator:
         mongo_uri: str | None = None,
         db_name: str = "ids",
         collection_name: str = "detections",
+        protected_ips: set[str] | None = None,
     ):
         self.iptables_runner = iptables_runner
         if collection is not None:
@@ -54,6 +75,12 @@ class Mitigator:
         else:
             client = MongoClient(mongo_uri or _load_mongo_uri())
             self.collection = client[db_name][collection_name]
+
+        if protected_ips is not None:
+            self.protected_ips = protected_ips
+        else:
+            own_ip = detect_own_ip()
+            self.protected_ips = {own_ip} if own_ip else set()
 
     def block(self, result: DetectionResult):
         """Block based on a single flow's ML classification."""
@@ -102,6 +129,24 @@ class Mitigator:
         return str(ipaddress.ip_address(ip))
 
     def _apply_block(self, attacker_ip: str, record_fields: dict):
+        if attacker_ip in self.protected_ips:
+            # Never block the host we're protecting -- e.g. its own retried
+            # connections to a temporarily-unreachable service can look like
+            # an attack to the model (see detect_own_ip() docstring for the
+            # real incident that motivated this). Still record it for
+            # visibility; just skip the iptables call and don't mark it
+            # blocked, since nothing was actually dropped.
+            record = {
+                "blocked_ip": attacker_ip,
+                "blocked": False,
+                "new_iptables_rule": False,
+                "self_block_skipped": True,
+                "reviewed": False,
+                "llm_reasoning": None,
+                **record_fields,
+            }
+            return self.collection.insert_one(record).inserted_id
+
         already_blocked = self._is_blocked(attacker_ip)
         if not already_blocked:
             self.iptables_runner(["-I", "INPUT", "-s", attacker_ip, "-j", "DROP"])
